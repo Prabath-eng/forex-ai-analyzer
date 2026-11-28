@@ -2741,15 +2741,15 @@ class EquityCurvePainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     if (values.length < 2) return;
 
-    const padding = 24.0;
+    const padding = 28.0;
     final chartWidth = size.width - padding * 2;
     final chartHeight = size.height - padding * 2;
 
-    final minValue = values.reduce(math.min);
-    final maxValue = values.reduce(math.max);
+    final minValue = math.min(0.0, values.reduce(math.min)).toDouble();
+    final maxValue = math.max(0.0, values.reduce(math.max)).toDouble();
     final range = math.max(maxValue - minValue, 1.0);
 
-    double xAt(int index) => padding + chartWidth * index / (values.length - 1);
+    double xAt(int i) => padding + chartWidth * i / (values.length - 1);
 
     double yAt(double value) =>
         padding + chartHeight * (maxValue - value) / range;
@@ -2767,15 +2767,13 @@ class EquityCurvePainter extends CustomPainter {
       );
     }
 
-    final zeroY = yAt(0).clamp(padding, size.height - padding);
-    final zeroPaint = Paint()
-      ..color = Colors.white38
-      ..strokeWidth = 1;
-
+    final zeroY = yAt(0);
     canvas.drawLine(
       Offset(padding, zeroY),
       Offset(size.width - padding, zeroY),
-      zeroPaint,
+      Paint()
+        ..color = Colors.white54
+        ..strokeWidth = 1.2,
     );
 
     final path = Path();
@@ -2788,14 +2786,71 @@ class EquityCurvePainter extends CustomPainter {
       }
     }
 
-    final linePaint = Paint()
-      ..color = values.last >= 0
-          ? const Color(0xFF00E676)
-          : const Color(0xFFFF5252)
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 2.5;
+    final lineColor = values.last >= 0
+        ? const Color(0xFF00E676)
+        : const Color(0xFFFF5252);
 
-    canvas.drawPath(path, linePaint);
+    canvas.drawPath(
+      path,
+      Paint()
+        ..color = lineColor
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.5,
+    );
+
+    final highIndex = values.indexOf(values.reduce(math.max));
+    final lowIndex = values.indexOf(values.reduce(math.min));
+
+    void drawMarker(int index, Color color) {
+      canvas.drawCircle(
+        Offset(xAt(index), yAt(values[index])),
+        4,
+        Paint()..color = color,
+      );
+    }
+
+    drawMarker(0, Colors.white);
+    drawMarker(values.length - 1, lineColor);
+    drawMarker(highIndex, const Color(0xFF00E676));
+    drawMarker(lowIndex, const Color(0xFFFF5252));
+
+    void drawLabel(String text, Offset position, Color color) {
+      final painter = TextPainter(
+        text: TextSpan(
+          text: text,
+          style: TextStyle(
+            color: color,
+            fontSize: 10,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: chartWidth);
+
+      final x = position.dx
+          .clamp(padding, size.width - padding - painter.width)
+          .toDouble();
+      final y = position.dy.clamp(0.0, size.height - painter.height).toDouble();
+
+      painter.paint(canvas, Offset(x, y));
+    }
+
+    drawLabel("START", Offset(xAt(0), yAt(values.first) - 15), Colors.white70);
+    drawLabel(
+      "END",
+      Offset(xAt(values.length - 1) - 20, yAt(values.last) - 15),
+      lineColor,
+    );
+    drawLabel(
+      "HIGH ${values[highIndex].toStringAsFixed(2)}%",
+      Offset(xAt(highIndex), yAt(values[highIndex]) - 15),
+      const Color(0xFF00E676),
+    );
+    drawLabel(
+      "LOW ${values[lowIndex].toStringAsFixed(2)}%",
+      Offset(xAt(lowIndex), yAt(values[lowIndex]) + 5),
+      const Color(0xFFFF5252),
+    );
   }
 
   @override
