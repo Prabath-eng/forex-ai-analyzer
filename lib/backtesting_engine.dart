@@ -38,6 +38,9 @@ class BacktestResult {
   final double winRate;
   final double netProfitPercent;
   final double maxDrawdownPercent;
+  final double peakEquityPercent;
+  final double currentDrawdownPercent;
+  final bool drawdownRecovered;
   final List<BacktestTrade> trades;
   final double profitFactor;
   final double averageWinPercent;
@@ -54,6 +57,9 @@ class BacktestResult {
     required this.netProfitPercent,
     required this.maxDrawdownPercent,
     required this.trades,
+    this.peakEquityPercent = 0,
+    this.currentDrawdownPercent = 0,
+    this.drawdownRecovered = true,
     this.profitFactor = 0,
     this.averageWinPercent = 0,
     this.averageLossPercent = 0,
@@ -445,6 +451,9 @@ class BacktestingEngine {
       winRate: total == 0 ? 0 : wins / total * 100,
       netProfitPercent: equity,
       maxDrawdownPercent: maxDrawdown,
+      peakEquityPercent: peak,
+      currentDrawdownPercent: peak - equity,
+      drawdownRecovered: equity >= peak,
       trades: trades,
       profitFactor: grossLoss == 0
           ? (grossProfit > 0 ? double.infinity : 0)

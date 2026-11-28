@@ -2246,13 +2246,26 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
                 ),
                 _backtestMetricTile("TOTAL TRADES", "${result.totalTrades}"),
                 _backtestMetricTile(
-                  "MAX DRAWDOWN",
+                  "MAX DRAWDOWN (PP)",
                   "${result.maxDrawdownPercent.toStringAsFixed(2)}%",
                   valueColor: Colors.orangeAccent,
                 ),
               ],
             ),
             const SizedBox(height: 16),
+            _backtestMetric(
+              "Peak Equity (cumulative)",
+              "${result.peakEquityPercent.toStringAsFixed(2)}%",
+            ),
+            _backtestMetric(
+              "Current Drawdown (pp)",
+              "${result.currentDrawdownPercent.toStringAsFixed(2)} pp",
+            ),
+            _backtestMetric(
+              "Drawdown Recovery",
+              result.drawdownRecovered ? "RECOVERED" : "BELOW PEAK",
+            ),
+            const SizedBox(height: 8),
             _backtestMetric("Wins", "${result.wins}"),
             _backtestMetric("Losses", "${result.losses}"),
             _backtestMetric(

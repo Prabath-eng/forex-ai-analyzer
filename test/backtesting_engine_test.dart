@@ -3,6 +3,22 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:forex_ai_analyzer/backtesting_engine.dart';
 
 void main() {
+  test('drawdown metrics have safe defaults', () {
+    const result = BacktestResult(
+      totalTrades: 0,
+      wins: 0,
+      losses: 0,
+      winRate: 0,
+      netProfitPercent: 0,
+      maxDrawdownPercent: 0,
+      trades: [],
+    );
+
+    expect(result.peakEquityPercent, 0);
+    expect(result.currentDrawdownPercent, 0);
+    expect(result.drawdownRecovered, true);
+  });
+
   test('empty candles returns zero trades', () {
     final engine = BacktestingEngine();
     final result = engine.run(asset: 'XAU/USD', candles: []);
