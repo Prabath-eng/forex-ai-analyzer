@@ -2270,6 +2270,10 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
               "${result.averageLossPercent.toStringAsFixed(2)}%",
             ),
             _backtestMetric(
+              "Average Return / Trade",
+              "${(result.totalTrades == 0 ? 0.0 : result.netProfitPercent / result.totalTrades).toStringAsFixed(2)}%",
+            ),
+            _backtestMetric(
               "Max Consecutive Wins",
               "${result.maxConsecutiveWins}",
             ),
