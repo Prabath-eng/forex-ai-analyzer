@@ -2270,7 +2270,9 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             _backtestMetric("Losses", "${result.losses}"),
             _backtestMetric(
               "Profit Factor",
-              result.profitFactor.isInfinite
+              result.profitFactor.isNaN
+                  ? "N/A"
+                  : result.profitFactor.isInfinite
                   ? "∞"
                   : result.profitFactor.toStringAsFixed(2),
             ),
