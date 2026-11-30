@@ -116,6 +116,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   final Map<String, List<Map<String, dynamic>>> _candleCache = {};
+  final Map<String, List<Map<String, dynamic>>> _backtestCandleCache = {};
   String marketTrend = 'WAITING';
   String trendStrength = '--';
   Widget _buildMarketStructureCard() {
@@ -432,31 +433,85 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
     }
   }
 
-  void _runBacktest() {
-    final cacheKey = _candleCacheKey(selectedAsset, selectedTimeframe);
-    final candles = _candleCache[cacheKey] ?? liveCandles;
-    if (candles.length < 11) {
-      setState(() => backtestMessage = "Need at least 11 candles");
-      return;
-    }
+  Future<void> _runBacktest() async {
+    final requestedAsset = selectedAsset;
+    final requestedTimeframe = selectedTimeframe;
+    final cacheKey = _candleCacheKey(requestedAsset, requestedTimeframe);
+
     setState(() {
       isBacktesting = true;
       backtestMessage = null;
+      backtestResult = null;
     });
-    final result = BacktestingEngine().run(
-      asset: selectedAsset,
-      candles: candles,
-      startDate: backtestStartDate,
-      endDate: backtestEndDate,
-    );
-    if (!mounted) return;
-    setState(() {
-      backtestResult = result;
-      backtestAsset = selectedAsset;
-      backtestTimeframe = selectedTimeframe;
-      backtestCandleCount = candles.length;
-      isBacktesting = false;
-    });
+
+    try {
+      var candles = _backtestCandleCache[cacheKey];
+
+      if (candles == null) {
+        final response = await _marketDataService.getTimeSeries(
+          requestedAsset,
+          interval: _apiInterval(requestedTimeframe),
+          outputsize: 5000,
+        );
+
+        final values = response['values'];
+        if (values is! List) {
+          throw Exception('Historical candle data is unavailable');
+        }
+
+        candles = values
+            .whereType<Map>()
+            .map((candle) => Map<String, dynamic>.from(candle))
+            .toList();
+
+        candles.sort(
+          (a, b) => (b['datetime']?.toString() ?? '').compareTo(
+            a['datetime']?.toString() ?? '',
+          ),
+        );
+
+        _backtestCandleCache[cacheKey] = candles;
+      }
+
+      if (!mounted) return;
+
+      if (selectedAsset != requestedAsset ||
+          selectedTimeframe != requestedTimeframe) {
+        setState(() => isBacktesting = false);
+        return;
+      }
+
+      if (candles.length < 11) {
+        setState(() {
+          backtestMessage = 'Need at least 11 historical candles';
+          isBacktesting = false;
+        });
+        return;
+      }
+
+      final result = BacktestingEngine().run(
+        asset: requestedAsset,
+        candles: candles,
+        startDate: backtestStartDate,
+        endDate: backtestEndDate,
+      );
+
+      if (!mounted) return;
+
+      setState(() {
+        backtestResult = result;
+        backtestAsset = requestedAsset;
+        backtestTimeframe = requestedTimeframe;
+        backtestCandleCount = candles!.length;
+        isBacktesting = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        backtestMessage = 'Backtest failed: $e';
+        isBacktesting = false;
+      });
+    }
   }
 
   void _calculateMarketTrend() {
@@ -2104,7 +2159,8 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   Widget _buildBacktestingPage() {
     final result = backtestResult;
     final cacheKey = _candleCacheKey(selectedAsset, selectedTimeframe);
-    final availableCandles = _candleCache[cacheKey] ?? liveCandles;
+    final availableCandles =
+        _backtestCandleCache[cacheKey] ?? _candleCache[cacheKey] ?? liveCandles;
     final availableDates =
         availableCandles
             .map((c) => DateTime.tryParse((c['datetime'] ?? '').toString()))

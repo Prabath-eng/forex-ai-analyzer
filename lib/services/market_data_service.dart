@@ -23,9 +23,7 @@ class MarketDataService {
     final response = await http.get(uri);
 
     if (response.statusCode != 200) {
-      throw Exception(
-        'Market data request failed: ${response.statusCode}',
-      );
+      throw Exception('Market data request failed: ${response.statusCode}');
     }
 
     final decoded = jsonDecode(response.body);
@@ -43,11 +41,12 @@ class MarketDataService {
     return decoded;
   }
 
-
   Future<Map<String, dynamic>> getTimeSeries(
     String symbol, {
     String interval = '15min',
     int outputsize = 100,
+    String? startDate,
+    String? endDate,
   }) async {
     final apiKey = await _apiKeyService.getApiKey();
 
@@ -55,19 +54,22 @@ class MarketDataService {
       throw Exception('Twelve Data API key is not saved');
     }
 
-    final uri = Uri.parse(
-      '$baseUrl/time_series?symbol=${Uri.encodeComponent(symbol)}'
-      '&interval=$interval'
-      '&outputsize=$outputsize'
-      '&apikey=$apiKey',
-    );
+    final queryParameters = <String, String>{
+      'symbol': symbol,
+      'interval': interval,
+      'outputsize': outputsize.toString(),
+      'apikey': apiKey,
+    };
+    if (startDate != null) queryParameters['start_date'] = startDate;
+    if (endDate != null) queryParameters['end_date'] = endDate;
+
+    final uri = Uri.parse('$baseUrl/time_series')
+        .replace(queryParameters: queryParameters);
 
     final response = await http.get(uri);
 
     if (response.statusCode != 200) {
-      throw Exception(
-        'Candlestick request failed: ${response.statusCode}',
-      );
+      throw Exception('Candlestick request failed: ${response.statusCode}');
     }
 
     final decoded = jsonDecode(response.body);
