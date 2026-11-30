@@ -433,7 +433,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
     }
   }
 
-  Future<void> _runBacktest() async {
+  Future<void> _runBacktest({bool loadOnly = false}) async {
     final requestedAsset = selectedAsset;
     final requestedTimeframe = selectedTimeframe;
     final cacheKey = _candleCacheKey(requestedAsset, requestedTimeframe);
@@ -484,6 +484,14 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
       if (candles.length < 11) {
         setState(() {
           backtestMessage = 'Need at least 11 historical candles';
+          isBacktesting = false;
+        });
+        return;
+      }
+
+      if (loadOnly) {
+        setState(() {
+          backtestMessage = 'Historical candles loaded: ${candles!.length}';
           isBacktesting = false;
         });
         return;
@@ -978,6 +986,9 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
           setState(() {
             bottomIndex = index;
           });
+          if (index == 3) {
+            _runBacktest(loadOnly: true);
+          }
         },
         destinations: const [
           NavigationDestination(
