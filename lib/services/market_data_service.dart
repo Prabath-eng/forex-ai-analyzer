@@ -22,6 +22,11 @@ class MarketDataService {
 
     final response = await http.get(uri);
 
+    if (response.statusCode == 429) {
+      throw Exception(
+        'API rate limit reached (HTTP 429). Please wait before retrying.',
+      );
+    }
     if (response.statusCode != 200) {
       throw Exception('Market data request failed: ${response.statusCode}');
     }
@@ -41,6 +46,44 @@ class MarketDataService {
     return decoded;
   }
 
+  Future<double> getLatestPrice(String symbol) async {
+    final apiKey = await _apiKeyService.getApiKey();
+
+    if (apiKey == null || apiKey.isEmpty) {
+      throw Exception('Twelve Data API key is not saved');
+    }
+
+    final uri = Uri.parse(
+      '$baseUrl/price?symbol=${Uri.encodeComponent(symbol)}&apikey=$apiKey',
+    );
+
+    final response = await http.get(uri);
+
+    if (response.statusCode == 429) {
+      throw Exception('API rate limit reached (HTTP 429).');
+    }
+    if (response.statusCode != 200) {
+      throw Exception('Latest price request failed: ${response.statusCode}');
+    }
+
+    final decoded = jsonDecode(response.body);
+
+    if (decoded is! Map<String, dynamic> || decoded['status'] == 'error') {
+      throw Exception(
+        decoded is Map
+            ? decoded['message']?.toString() ?? 'Latest price API error'
+            : 'Invalid latest price response',
+      );
+    }
+
+    final price = double.tryParse(decoded['price']?.toString() ?? '');
+    if (price == null || !price.isFinite || price <= 0) {
+      throw Exception('Invalid latest market price');
+    }
+
+    return price;
+  }
+
   Future<Map<String, dynamic>> getTimeSeries(
     String symbol, {
     String interval = '15min',
@@ -58,6 +101,7 @@ class MarketDataService {
       'symbol': symbol,
       'interval': interval,
       'outputsize': outputsize.toString(),
+      'timezone': 'UTC',
       'apikey': apiKey,
     };
     if (startDate != null) queryParameters['start_date'] = startDate;
@@ -68,6 +112,11 @@ class MarketDataService {
 
     final response = await http.get(uri);
 
+    if (response.statusCode == 429) {
+      throw Exception(
+        'API rate limit reached (HTTP 429). Please wait before retrying.',
+      );
+    }
     if (response.statusCode != 200) {
       throw Exception('Candlestick request failed: ${response.statusCode}');
     }

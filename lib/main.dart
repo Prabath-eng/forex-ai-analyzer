@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 
 import 'fvg_detector.dart';
 import 'order_block_detector.dart';
@@ -11,9 +13,110 @@ import 'backtesting_engine.dart';
 import 'atr_calculator.dart';
 import 'services/api_key_service.dart';
 import 'services/market_data_service.dart';
+import 'services/trade_outcome_tracker.dart';
+
+int priceDecimals(String asset) {
+  if (asset.startsWith("XAU")) return 2;
+  if (asset.endsWith("JPY")) return 3;
+  return 5;
+}
 
 void main() {
   runApp(const ForexAIAnalyzerApp());
+}
+
+Map<String, dynamic> _runBacktestInBackground(Map<String, dynamic> args) {
+  final candles = (args["candles"] as List)
+      .map((c) => Map<String, dynamic>.from(c as Map))
+      .toList();
+
+  final result = BacktestingEngine().run(
+    asset: args["asset"] as String,
+    candles: candles,
+    startDate: args["startDate"] == null
+        ? null
+        : DateTime.parse(args["startDate"] as String),
+    endDate: args["endDate"] == null
+        ? null
+        : DateTime.parse(args["endDate"] as String),
+  );
+
+  return {
+    "totalTrades": result.totalTrades,
+    "wins": result.wins,
+    "losses": result.losses,
+    "winRate": result.winRate,
+    "netProfitPercent": result.netProfitPercent,
+    "maxDrawdownPercent": result.maxDrawdownPercent,
+    "peakEquityPercent": result.peakEquityPercent,
+    "currentDrawdownPercent": result.currentDrawdownPercent,
+    "drawdownRecovered": result.drawdownRecovered,
+    "profitFactor": result.profitFactor,
+    "averageWinPercent": result.averageWinPercent,
+    "averageLossPercent": result.averageLossPercent,
+    "maxConsecutiveWins": result.maxConsecutiveWins,
+    "maxConsecutiveLosses": result.maxConsecutiveLosses,
+    "equityCurvePercent": result.equityCurvePercent,
+    "trades": result.trades
+        .map(
+          (t) => {
+            "direction": t.direction,
+            "signalTime": t.signalTime,
+            "entryTime": t.entryTime,
+            "entryPrice": t.entryPrice,
+            "stopLoss": t.stopLoss,
+            "takeProfit": t.takeProfit,
+            "exitTime": t.exitTime,
+            "exitPrice": t.exitPrice,
+            "result": t.result,
+            "profitPercent": t.profitPercent,
+            "riskCalculationMethod": t.riskCalculationMethod,
+          },
+        )
+        .toList(),
+  };
+}
+
+BacktestResult _backtestResultFromMap(Map<String, dynamic> data) {
+  double number(String key) => (data[key] as num).toDouble();
+
+  final trades = (data["trades"] as List).map((item) {
+    final t = Map<String, dynamic>.from(item as Map);
+    return BacktestTrade(
+      direction: t["direction"] as String,
+      signalTime: t["signalTime"] as String,
+      entryTime: t["entryTime"] as String,
+      entryPrice: (t["entryPrice"] as num).toDouble(),
+      stopLoss: (t["stopLoss"] as num).toDouble(),
+      takeProfit: (t["takeProfit"] as num).toDouble(),
+      exitTime: t["exitTime"] as String?,
+      exitPrice: (t["exitPrice"] as num?)?.toDouble(),
+      result: t["result"] as String?,
+      profitPercent: (t["profitPercent"] as num?)?.toDouble(),
+      riskCalculationMethod: t["riskCalculationMethod"] as String,
+    );
+  }).toList();
+
+  return BacktestResult(
+    totalTrades: data["totalTrades"] as int,
+    wins: data["wins"] as int,
+    losses: data["losses"] as int,
+    winRate: number("winRate"),
+    netProfitPercent: number("netProfitPercent"),
+    maxDrawdownPercent: number("maxDrawdownPercent"),
+    peakEquityPercent: number("peakEquityPercent"),
+    currentDrawdownPercent: number("currentDrawdownPercent"),
+    drawdownRecovered: data["drawdownRecovered"] as bool,
+    trades: trades,
+    profitFactor: number("profitFactor"),
+    averageWinPercent: number("averageWinPercent"),
+    averageLossPercent: number("averageLossPercent"),
+    maxConsecutiveWins: data["maxConsecutiveWins"] as int,
+    maxConsecutiveLosses: data["maxConsecutiveLosses"] as int,
+    equityCurvePercent: (data["equityCurvePercent"] as List)
+        .map((v) => (v as num).toDouble())
+        .toList(),
+  );
 }
 
 class ForexAIAnalyzerApp extends StatelessWidget {
@@ -47,6 +150,9 @@ class AnalyzerHome extends StatefulWidget {
 
 class _AnalyzerHomeState extends State<AnalyzerHome> {
   final AtrCalculator _atrCalculator = AtrCalculator();
+  final TradeOutcomeTracker _tradeTracker = TradeOutcomeTracker();
+  List<Map<String, dynamic>> _trackedTrades = [];
+  bool _isTradeHistoryLoading = true;
   String selectedAsset = 'XAU/USD';
   String selectedTimeframe = '15m';
   int bottomIndex = 0;
@@ -72,8 +178,16 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   String marketPrice = '--';
   String marketChange = '--';
   bool isMarketLoading = false;
+  Timer? _marketRefreshTimer;
+  bool _isLoadingMarketData = false;
+  DateTime? _apiCooldownUntil;
   final Map<String, Map<String, String>> _quoteCache = {};
+  final List<String> _priceDiagnostics = [];
   List<Map<String, dynamic>> liveCandles = [];
+
+  List<Map<String, dynamic>> get _analysisCandles => liveCandles.length > 1
+      ? liveCandles.skip(1).toList()
+      : <Map<String, dynamic>>[];
   MarketStructure marketStructure = const MarketStructure(
     structure: 'NONE',
     trend: 'NEUTRAL',
@@ -86,7 +200,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   void _updateMarketStructure() {
     marketStructure = _statefulMarketStructure.update(
       asset: selectedAsset,
-      candles: liveCandles,
+      candles: _analysisCandles,
     );
   }
 
@@ -317,6 +431,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
 
   @override
   void dispose() {
+    _marketRefreshTimer?.cancel();
     _apiKeyController.dispose();
     super.dispose();
   }
@@ -325,10 +440,131 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   void initState() {
     super.initState();
     _calculateSignal();
+    _loadTradeHistory();
     _loadMarketData();
+    _marketRefreshTimer = Timer.periodic(const Duration(minutes: 5), (_) {
+      if (mounted && !_isLoadingMarketData) {
+        _loadMarketData();
+      }
+    });
+  }
+
+  String? _lastTradeRecordRequest;
+
+  Future<void> _recordTradeSignal({
+    required String direction,
+    required double entry,
+    required double stopLoss,
+    required double takeProfit,
+    required int confidence,
+  }) async {
+    final asset = selectedAsset;
+    final timeframe = selectedTimeframe;
+    final requestKey = '$asset|$timeframe|$direction';
+
+    if (_lastTradeRecordRequest == requestKey) return;
+    _lastTradeRecordRequest = requestKey;
+
+    try {
+      final trades = await _tradeTracker.recordSignal(
+        asset: asset,
+        timeframe: timeframe,
+        direction: direction,
+        entryPrice: entry,
+        stopLoss: stopLoss,
+        takeProfit: takeProfit,
+        confidence: confidence,
+      );
+
+      if (!mounted) return;
+      setState(() => _trackedTrades = trades);
+    } catch (e) {
+      debugPrint('Trade signal recording failed: $e');
+    } finally {
+      if (_lastTradeRecordRequest == requestKey) {
+        _lastTradeRecordRequest = null;
+      }
+    }
+  }
+
+  Future<void> _setBrokerTradeOutcome(Map<String, dynamic> trade) async {
+    final tradeId = trade['id']?.toString();
+    if (tradeId == null || tradeId.isEmpty) return;
+
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Set Exness MT5 Result'),
+        content: const Text(
+          'Choose the actual result shown in your MT5 account.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, 'WIN'),
+            child: const Text('WIN'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, 'LOSS'),
+            child: const Text('LOSS'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, 'OPEN'),
+            child: const Text('OPEN'),
+          ),
+        ],
+      ),
+    );
+
+    if (selected == null) return;
+
+    try {
+      final trades = await _tradeTracker.updateBrokerResult(
+        tradeId: tradeId,
+        result: selected,
+      );
+      if (!mounted) return;
+      setState(() => _trackedTrades = trades);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('MT5 result saved: $selected')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Could not save MT5 result: $e')));
+    }
+  }
+
+  Future<void> _loadTradeHistory() async {
+    try {
+      final trades = await _tradeTracker.loadTrades();
+      if (!mounted) return;
+      setState(() {
+        _trackedTrades = trades;
+        _isTradeHistoryLoading = false;
+      });
+    } catch (e) {
+      debugPrint('Trade history load failed: $e');
+      if (mounted) {
+        setState(() => _isTradeHistoryLoading = false);
+      }
+    }
   }
 
   Future<void> _loadMarketData() async {
+    if (!mounted || _isLoadingMarketData) return;
+    final cooldown = _apiCooldownUntil;
+    if (cooldown != null && DateTime.now().isBefore(cooldown)) {
+      if (mounted) {
+        setState(() {
+          marketChange =
+              'API rate limit: retry after ${cooldown.difference(DateTime.now()).inMinutes + 1} min';
+          isMarketLoading = false;
+        });
+      }
+      return;
+    }
+    _isLoadingMarketData = true;
+
     final requestedAsset = selectedAsset;
     final requestedTimeframe = selectedTimeframe;
     final cacheKey = _candleCacheKey(requestedAsset, requestedTimeframe);
@@ -344,19 +580,37 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
     });
 
     try {
-      final quote = cached != null
-          ? {
-              'close': cached['price'],
-              'percent_change': cached['change']?.replaceAll('%', ''),
+      final quote = requestedAsset == 'XAU/USD'
+          ? <String, dynamic>{
+              'price': await _marketDataService.getLatestPrice(requestedAsset),
             }
           : await _marketDataService.getQuote(requestedAsset);
+
+      final rawApiPrice =
+          quote['close']?.toString() ?? quote['price']?.toString() ?? '--';
+      final previousPrice = marketPrice;
+      final diagnostic =
+          '${DateTime.now().toLocal().toString().substring(11, 19)} | API: $rawApiPrice | Prev: $previousPrice';
+
+      if (mounted) {
+        setState(() {
+          _priceDiagnostics.insert(0, diagnostic);
+          if (_priceDiagnostics.length > 10) {
+            _priceDiagnostics.removeLast();
+          }
+        });
+      }
+
+      debugPrint(
+        'PRICE DEBUG | asset=$requestedAsset | rawApiPrice=$rawApiPrice | previousPrice=$previousPrice',
+      );
 
       if (!mounted || selectedAsset != requestedAsset) return;
 
       final price =
           double.tryParse(
             quote['close']?.toString() ?? quote['price']?.toString() ?? '',
-          )?.toStringAsFixed(2) ??
+          )?.toStringAsFixed(priceDecimals(requestedAsset)) ??
           '--';
 
       final change =
@@ -377,14 +631,11 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
       });
 
       try {
-        final cachedCandles = _candleCache[cacheKey];
-        final candles = cachedCandles != null
-            ? {'values': cachedCandles}
-            : await _marketDataService.getTimeSeries(
-                requestedAsset,
-                interval: _apiInterval(requestedTimeframe),
-                outputsize: 100,
-              );
+        final candles = await _marketDataService.getTimeSeries(
+          requestedAsset,
+          interval: _apiInterval(requestedTimeframe),
+          outputsize: 100,
+        );
 
         if (!mounted ||
             selectedAsset != requestedAsset ||
@@ -406,6 +657,25 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             ),
           );
           _candleCache[cacheKey] = liveCandles;
+
+          try {
+            final updatedTrades = await _tradeTracker.updateOpenTrades(
+              asset: requestedAsset,
+              timeframe: requestedTimeframe,
+              candles: liveCandles,
+            );
+
+            if (!mounted ||
+                selectedAsset != requestedAsset ||
+                selectedTimeframe != requestedTimeframe) {
+              return;
+            }
+
+            setState(() => _trackedTrades = updatedTrades);
+          } catch (e) {
+            debugPrint('Trade outcome update failed: $e');
+          }
+
           _updateMarketStructure();
           _calculateMarketTrend();
 
@@ -425,11 +695,26 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
         return;
       }
 
+      final errorMessage = e.toString();
+      if (errorMessage.contains('429') ||
+          errorMessage.toLowerCase().contains('rate limit')) {
+        _apiCooldownUntil = DateTime.now().add(const Duration(minutes: 15));
+      }
+
       setState(() {
-        marketPrice = 'API Error';
-        marketChange = e.toString();
+        if (marketPrice == '--' || marketPrice.isEmpty) {
+          marketPrice = '--';
+        }
+        marketChange = errorMessage;
         isMarketLoading = false;
       });
+    } finally {
+      _isLoadingMarketData = false;
+      if (mounted &&
+          (selectedAsset != requestedAsset ||
+              selectedTimeframe != requestedTimeframe)) {
+        _loadMarketData();
+      }
     }
   }
 
@@ -497,12 +782,17 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
         return;
       }
 
-      final result = BacktestingEngine().run(
-        asset: requestedAsset,
-        candles: candles,
-        startDate: backtestStartDate,
-        endDate: backtestEndDate,
-      );
+      final resultData =
+          await compute<Map<String, dynamic>, Map<String, dynamic>>(
+            _runBacktestInBackground,
+            {
+              "asset": requestedAsset,
+              "candles": candles,
+              "startDate": backtestStartDate?.toIso8601String(),
+              "endDate": backtestEndDate?.toIso8601String(),
+            },
+          );
+      final result = _backtestResultFromMap(resultData);
 
       if (!mounted) return;
 
@@ -523,13 +813,13 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   void _calculateMarketTrend() {
-    if (liveCandles.length < 5) {
+    if (_analysisCandles.length < 5) {
       marketTrend = 'WAITING';
       trendStrength = '--';
       return;
     }
 
-    final recent = liveCandles.take(20).toList();
+    final recent = _analysisCandles.take(20).toList();
 
     final closes = recent
         .map((candle) => double.tryParse(candle['close']?.toString() ?? ''))
@@ -559,7 +849,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   void _calculateSignal() {
-    if (liveCandles.length < 5) {
+    if (_analysisCandles.length < 5) {
       setState(() {
         signal = 'NEUTRAL';
         signalConfidence = 50;
@@ -605,7 +895,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
     score += trendScore;
 
     int momentumScore = 0;
-    final closes = liveCandles
+    final closes = _analysisCandles
         .map((c) => double.tryParse(c['close']?.toString() ?? ''))
         .whereType<double>()
         .take(20)
@@ -625,7 +915,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
     int fvgScore = 0;
     String fvgReason = 'No active FVG at current price';
     if (price > 0) {
-      for (final gap in detectFairValueGaps(liveCandles)) {
+      for (final gap in detectFairValueGaps(_analysisCandles)) {
         if (!gap.filled && price >= gap.bottom && price <= gap.top) {
           fvgScore = gap.direction == 'BULLISH' ? 1 : -1;
           fvgReason = '${gap.direction} FVG zone contains current price';
@@ -638,7 +928,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
     int orderBlockScore = 0;
     String orderBlockReason = 'No active Order Block at current price';
     if (price > 0) {
-      for (final block in detectOrderBlocks(liveCandles)) {
+      for (final block in detectOrderBlocks(_analysisCandles)) {
         if (block.confirmed &&
             !block.filled &&
             !block.invalidated &&
@@ -667,7 +957,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
         marketStructure.trend == 'BEARISH';
 
     debugPrint(
-      'SIGNAL DEBUG: total=$score, liquidity=$liquidityLevelScore, sweep=$sweepScore, candle=$candleScore, SR=$srScore, trendScore=$trendScore, momentum=$momentumScore, FVG=$fvgScore, OB=$orderBlockScore, trend=$marketTrend, structure=${marketStructure.trend}, candles=${liveCandles.length}',
+      'SIGNAL DEBUG: total=$score, liquidity=$liquidityLevelScore, sweep=$sweepScore, candle=$candleScore, SR=$srScore, trendScore=$trendScore, momentum=$momentumScore, FVG=$fvgScore, OB=$orderBlockScore, trend=$marketTrend, structure=${marketStructure.trend}, candles=${_analysisCandles.length}',
     );
 
     String newSignal = 'NEUTRAL';
@@ -735,6 +1025,35 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
       },
       {'name': 'Market Trend', 'score': '$trendScore', 'reason': marketTrend},
       {
+        'name': 'Market Structure',
+        'score': '0',
+        'reason': marketStructure.trend == 'BULLISH'
+            ? 'Bullish structure confirmed: ${marketStructure.structure}'
+            : marketStructure.trend == 'BEARISH'
+            ? 'Bearish structure confirmed: ${marketStructure.structure}'
+            : 'Market structure not confirmed: ${marketStructure.structure}',
+      },
+      {
+        'name': 'BOS / CHOCH',
+        'score': '0',
+        'reason': marketStructure.choch
+            ? 'CHOCH confirmed: possible trend reversal detected'
+            : marketStructure.bos
+            ? 'BOS confirmed: continuation break detected'
+            : 'No confirmed BOS or CHOCH',
+      },
+      {
+        'name': 'Trend Confirmation',
+        'score': '0',
+        'reason': trendAgreesBullish
+            ? 'Bullish trend and market structure agree'
+            : trendAgreesBearish
+            ? 'Bearish trend and market structure agree'
+            : chochActive
+            ? 'CHOCH detected: wait for trend confirmation'
+            : 'Trend and market structure are not aligned',
+      },
+      {
         'name': 'Momentum',
         'score': '$momentumScore',
         'reason': momentumScore > 0
@@ -756,7 +1075,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
     final calculatedEntry = newSignal != 'NEUTRAL' && entry != null && entry > 0
         ? entry
         : null;
-    final atr = _atrCalculator.calculate(liveCandles);
+    final atr = _atrCalculator.calculate(_analysisCandles);
     final atrRisk = calculatedEntry != null && atr != null
         ? _atrCalculator.calculateRisk(
             direction: newSignal,
@@ -792,6 +1111,26 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
       signalDebug =
           "Score: $score | Trend: $marketTrend | Structure: ${marketStructure.trend}";
     });
+
+    if (calculatedEntry != null &&
+        calculatedStopLoss != null &&
+        calculatedTakeProfit != null) {
+      _recordTradeSignal(
+        direction: newSignal,
+        entry: calculatedEntry,
+        stopLoss: calculatedStopLoss,
+        takeProfit: calculatedTakeProfit,
+        confidence: confidence,
+      );
+    } else {
+      _recordTradeSignal(
+        direction: 'NEUTRAL',
+        entry: 0,
+        stopLoss: 0,
+        takeProfit: 0,
+        confidence: confidence,
+      );
+    }
   }
 
   String _candlestickLabel() {
@@ -809,9 +1148,9 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   Map<String, double> _supportResistance() {
-    if (liveCandles.length < 10) return {"support": 0, "resistance": 0};
+    if (_analysisCandles.length < 10) return {"support": 0, "resistance": 0};
 
-    final recent = liveCandles.take(20).toList();
+    final recent = _analysisCandles.take(20).toList();
     final highs = recent
         .map((c) => double.tryParse(c["high"]?.toString() ?? ""))
         .whereType<double>()
@@ -830,10 +1169,10 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   int _candlestickScore() {
-    if (liveCandles.length < 2) return 0;
+    if (_analysisCandles.length < 2) return 0;
 
-    final current = liveCandles[0];
-    final previous = liveCandles[1];
+    final current = _analysisCandles[0];
+    final previous = _analysisCandles[1];
 
     final open = double.tryParse(current["open"]?.toString() ?? "");
     final high = double.tryParse(current["high"]?.toString() ?? "");
@@ -879,10 +1218,10 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   int _liquiditySweepScore() {
-    if (liveCandles.length < 5) return 0;
+    if (_analysisCandles.length < 5) return 0;
 
     final liquidity = _liquidityLevels();
-    final current = liveCandles[0];
+    final current = _analysisCandles[0];
 
     final high = double.tryParse(current["high"]?.toString() ?? "");
     final low = double.tryParse(current["low"]?.toString() ?? "");
@@ -908,11 +1247,11 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   Map<String, double> _liquidityLevels() {
-    if (liveCandles.length < 10) {
+    if (_analysisCandles.length < 10) {
       return {"high": 0, "low": 0};
     }
 
-    final recent = liveCandles.skip(1).take(30).toList();
+    final recent = _analysisCandles.take(30).toList();
     final highs = recent
         .map((c) => double.tryParse(c["high"]?.toString() ?? ""))
         .whereType<double>()
@@ -967,9 +1306,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
         ),
         actions: [
           IconButton(
-            onPressed: () {
-              setState(() {});
-            },
+            onPressed: _isLoadingMarketData ? null : _loadMarketData,
             icon: const Icon(Icons.refresh),
           ),
           IconButton(
@@ -1093,6 +1430,9 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             onTap: () {
               setState(() {
                 selectedAsset = asset;
+                final cached = _quoteCache[asset];
+                marketPrice = cached?["price"] ?? "--";
+                marketChange = cached?["change"] ?? "--";
               });
               _loadMarketData();
             },
@@ -1166,6 +1506,15 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
                   fontWeight: FontWeight.bold,
                 ),
               ),
+              if (_priceDiagnostics.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                ..._priceDiagnostics.map(
+                  (line) => Text(
+                    line,
+                    style: const TextStyle(color: Colors.white54, fontSize: 9),
+                  ),
+                ),
+              ],
             ],
           ),
         ],
@@ -1425,7 +1774,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   Widget _riskRow(String label, double price) {
-    final decimals = selectedAsset.startsWith('XAU') ? 2 : 5;
+    final decimals = priceDecimals(selectedAsset);
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
@@ -1500,6 +1849,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             width: double.infinity,
             child: CustomPaint(
               painter: CandleChartPainter(
+                asset: selectedAsset,
                 candles: liveCandles,
                 fvgGaps: detectFairValueGaps(liveCandles),
                 orderBlocks: detectOrderBlocks(liveCandles),
@@ -1839,6 +2189,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
                     width: double.infinity,
                     child: CustomPaint(
                       painter: CandleChartPainter(
+                        asset: selectedAsset,
                         candles: liveCandles,
                         fvgGaps: detectFairValueGaps(liveCandles),
                         orderBlocks: detectOrderBlocks(liveCandles),
@@ -1855,6 +2206,21 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   Widget _buildHistoryPage() {
+    final wins = _trackedTrades.where((t) => t['status'] == 'WIN').length;
+    final losses = _trackedTrades.where((t) => t['status'] == 'LOSS').length;
+    final open = _trackedTrades.where((t) => t['status'] == 'OPEN').length;
+    final review = _trackedTrades.where((t) => t['status'] == 'REVIEW').length;
+    final completed = wins + losses;
+    final winRate = completed == 0 ? 0.0 : wins / completed * 100;
+    final mt5Wins = _trackedTrades
+        .where((t) => t['brokerStatus'] == 'WIN')
+        .length;
+    final mt5Losses = _trackedTrades
+        .where((t) => t['brokerStatus'] == 'LOSS')
+        .length;
+    final mt5Completed = mt5Wins + mt5Losses;
+    final mt5WinRate = mt5Completed == 0 ? 0.0 : mt5Wins / mt5Completed * 100;
+
     return SafeArea(
       child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(14, 16, 14, 24),
@@ -1862,92 +2228,278 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Signal History',
+              'Trade History',
               style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
             ),
             const SizedBox(height: 6),
             const Text(
-              'Previous AI market signals',
+              'Tracked AI signals and trade outcomes',
               style: TextStyle(color: Colors.white54),
             ),
             const SizedBox(height: 16),
-            _historyItem('XAU/USD', 'BUY', '87%', '15m', 'Today, 19:42'),
-            _historyItem('EUR/USD', 'SELL', '81%', '1H', 'Today, 18:25'),
-            _historyItem('GBP/USD', 'BUY', '76%', '30m', 'Today, 17:10'),
-            _historyItem('USD/JPY', 'SELL', '73%', '4H', 'Today, 15:48'),
+            if (_isTradeHistoryLoading)
+              const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(28),
+                  child: CircularProgressIndicator(),
+                ),
+              )
+            else ...[
+              Row(
+                children: [
+                  Expanded(
+                    child: _historyStat('TOTAL', '${_trackedTrades.length}'),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(child: _historyStat('WINS', '$wins')),
+                  const SizedBox(width: 8),
+                  Expanded(child: _historyStat('LOSSES', '$losses')),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(child: _historyStat('OPEN', '$open')),
+                  const SizedBox(width: 8),
+                  Expanded(child: _historyStat('REVIEW', '$review')),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _historyStat(
+                      'WIN RATE',
+                      '${winRate.toStringAsFixed(1)}%',
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'EXNESS MT5 RESULTS',
+                style: TextStyle(
+                  color: Colors.white70,
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(child: _historyStat('MT5 WINS', '$mt5Wins')),
+                  const SizedBox(width: 8),
+                  Expanded(child: _historyStat('MT5 LOSSES', '$mt5Losses')),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: _historyStat(
+                      'MT5 WIN RATE',
+                      '${mt5WinRate.toStringAsFixed(1)}%',
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 20),
+              if (_trackedTrades.isEmpty)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(22),
+                  decoration: _boxDecoration(),
+                  child: const Column(
+                    children: [
+                      Icon(Icons.history, size: 38, color: Colors.white38),
+                      SizedBox(height: 10),
+                      Text(
+                        'No tracked trades yet',
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      SizedBox(height: 5),
+                      Text(
+                        'New BUY and SELL signals will appear here.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.white54, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                ..._trackedTrades.reversed.map(_tradeHistoryCard),
+              const SizedBox(height: 12),
+              const Text(
+                'Win rate uses completed WIN and LOSS trades only. '
+                'REVIEW and OPEN trades are excluded. '
+                'Outcomes are evaluated using Twelve Data candles, '
+                'not actual broker executions.',
+                style: TextStyle(color: Colors.white38, fontSize: 11),
+              ),
+            ],
           ],
         ),
       ),
     );
   }
 
-  Widget _historyItem(
-    String asset,
-    String signal,
-    String confidence,
-    String timeframe,
-    String time,
-  ) {
-    final bool isBuy = signal == 'BUY';
+  Widget _historyStat(String label, String value) {
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 13, horizontal: 8),
+      decoration: _boxDecoration(),
+      child: Column(
+        children: [
+          Text(
+            value,
+            style: const TextStyle(fontSize: 19, fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            label,
+            style: const TextStyle(color: Colors.white54, fontSize: 9),
+          ),
+        ],
+      ),
+    );
+  }
+
+  String _tradePriceLabel(dynamic value, String asset) {
+    final price = double.tryParse(value?.toString() ?? '');
+    if (price == null) return '--';
+    final decimals = asset.startsWith('XAU')
+        ? 2
+        : asset.endsWith('JPY')
+        ? 3
+        : 5;
+    return price.toStringAsFixed(decimals);
+  }
+
+  Widget _tradeHistoryCard(Map<String, dynamic> trade) {
+    final asset = trade['asset']?.toString() ?? '--';
+    final direction = trade['direction']?.toString() ?? '--';
+    final status = trade['status']?.toString() ?? 'OPEN';
+    final isBuy = direction == 'BUY';
+    final statusColor = status == 'WIN'
+        ? const Color(0xFF00E676)
+        : status == 'LOSS'
+        ? Colors.redAccent
+        : status == 'REVIEW'
+        ? Colors.orangeAccent
+        : Colors.lightBlueAccent;
+
+    final created = DateTime.tryParse(trade['createdAt']?.toString() ?? '');
+    final timeLabel = created == null
+        ? '--'
+        : created.toLocal().toString().substring(0, 16);
 
     return Container(
       width: double.infinity,
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.all(14),
       decoration: _boxDecoration(),
-      child: Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              color: isBuy ? const Color(0xFF063D27) : const Color(0xFF3D1010),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Icon(
-              isBuy ? Icons.trending_up : Icons.trending_down,
-              color: isBuy ? const Color(0xFF00E676) : Colors.redAccent,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  asset,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 15,
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  '$time • $timeframe',
-                  style: const TextStyle(color: Colors.white54, fontSize: 11),
-                ),
-              ],
-            ),
-          ),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.end,
+          Row(
             children: [
-              Text(
-                signal,
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  color: isBuy ? const Color(0xFF00E676) : Colors.redAccent,
+              Icon(
+                isBuy ? Icons.trending_up : Icons.trending_down,
+                color: isBuy ? const Color(0xFF00E676) : Colors.redAccent,
+              ),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(
+                  '$asset  •  ${trade['timeframe'] ?? '--'}',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
                 ),
               ),
-              const SizedBox(height: 4),
               Text(
-                confidence,
-                style: const TextStyle(color: Colors.white70, fontSize: 11),
+                status,
+                style: TextStyle(
+                  color: statusColor,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 7),
+          Text(
+            '$direction  •  Signal score: ${trade['confidence'] ?? '--'}',
+            style: const TextStyle(color: Colors.white70, fontSize: 12),
+          ),
+          const SizedBox(height: 5),
+          Text(
+            timeLabel,
+            style: const TextStyle(color: Colors.white38, fontSize: 11),
+          ),
+          const Divider(color: Colors.white12, height: 20),
+          Row(
+            children: [
+              Expanded(
+                child: _historyPrice(
+                  'ENTRY',
+                  _tradePriceLabel(trade['entryPrice'], asset),
+                ),
+              ),
+              Expanded(
+                child: _historyPrice(
+                  'STOP LOSS',
+                  _tradePriceLabel(trade['stopLoss'], asset),
+                ),
+              ),
+              Expanded(
+                child: _historyPrice(
+                  'TAKE PROFIT',
+                  _tradePriceLabel(trade['takeProfit'], asset),
+                ),
+              ),
+            ],
+          ),
+          if (trade['resultReason'] != null) ...[
+            const SizedBox(height: 10),
+            Text(
+              'Twelve Data: ${trade['resultReason']}',
+              style: const TextStyle(color: Colors.white54, fontSize: 11),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'MT5 RESULT: ${trade['brokerStatus'] ?? 'NOT SET'}',
+                  style: TextStyle(
+                    color: trade['brokerStatus'] == 'WIN'
+                        ? const Color(0xFF00E676)
+                        : trade['brokerStatus'] == 'LOSS'
+                        ? Colors.redAccent
+                        : Colors.white70,
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: () => _setBrokerTradeOutcome(trade),
+                child: const Text('SET MT5 RESULT'),
               ),
             ],
           ),
         ],
       ),
+    );
+  }
+
+  Widget _historyPrice(String label, String value) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: const TextStyle(color: Colors.white38, fontSize: 9)),
+        const SizedBox(height: 4),
+        Text(
+          value,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ],
     );
   }
 
@@ -2475,8 +3027,10 @@ class CandleChartPainter extends CustomPainter {
   final List<Map<String, dynamic>> candles;
   final List<FairValueGap> fvgGaps;
   final List<OrderBlock> orderBlocks;
+  final String asset;
 
   CandleChartPainter({
+    required this.asset,
     required this.candles,
     required this.fvgGaps,
     required this.orderBlocks,
@@ -2605,13 +3159,7 @@ class CandleChartPainter extends CustomPainter {
 
       final textPainter = TextPainter(
         text: TextSpan(
-          text: price.toStringAsFixed(
-            price >= 1000
-                ? 2
-                : price >= 100
-                ? 3
-                : 4,
-          ),
+          text: price.toStringAsFixed(priceDecimals(asset)),
           style: const TextStyle(color: Colors.white38, fontSize: 9),
         ),
         textDirection: TextDirection.ltr,
@@ -2784,13 +3332,7 @@ class CandleChartPainter extends CustomPainter {
 
     final TextPainter currentText = TextPainter(
       text: TextSpan(
-        text: currentPrice.toStringAsFixed(
-          currentPrice >= 1000
-              ? 2
-              : currentPrice >= 100
-              ? 3
-              : 4,
-        ),
+        text: currentPrice.toStringAsFixed(priceDecimals(asset)),
         style: const TextStyle(
           color: Color(0xFF00E676),
           fontSize: 10,

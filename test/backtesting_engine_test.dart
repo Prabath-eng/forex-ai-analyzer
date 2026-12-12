@@ -43,6 +43,27 @@ void main() {
     expect(result.totalTrades, 0);
   });
 
+  test('invalid OHLC candle rejects the backtest safely', () {
+    final candles = List.generate(
+      11,
+      (i) => {
+        'datetime': '2026-01-01T00:${i.toString().padLeft(2, '0')}:00',
+        'open': 100.0,
+        'high': 101.0,
+        'low': 99.0,
+        'close': 100.0,
+      },
+    );
+
+    candles[5]['high'] = 98.0;
+
+    final result = BacktestingEngine().run(asset: 'XAU/USD', candles: candles);
+
+    expect(result.totalTrades, 0);
+    expect(result.wins, 0);
+    expect(result.losses, 0);
+  });
+
   test('BacktestTrade defaults to percentage fallback', () {
     final trade = BacktestTrade(
       direction: 'BUY',
@@ -70,7 +91,7 @@ void main() {
     expect(trade.riskCalculationMethod, 'ATR-BASED');
   });
 
-  test('BUY trade reaches take profit using percentage fallback', () {
+  test('BUY trade hits stop loss after a downward gap', () {
     final candles = [
       [10.0, 5.0, 8.0, 8.0],
       [9.0, 4.0, 5.0, 5.0],
@@ -82,7 +103,48 @@ void main() {
       [14.0, 7.0, 13.0, 13.0],
       [18.0, 15.5, 16.0, 16.0],
       [17.0, 14.5, 16.2, 15.8],
-      [17.0, 16.1, 16.8, 16.2],
+      [16.4, 16.1, 16.2, 16.2],
+      [15.8, 15.5, 15.6, 15.6],
+    ];
+
+    final history = List.generate(candles.length, (i) {
+      final bar = candles[i];
+      return {
+        'datetime':
+            '2026-01-01T${(i * 15 ~/ 60).toString().padLeft(2, '0')}:${(i * 15 % 60).toString().padLeft(2, '0')}:00',
+        'open': bar[3],
+        'high': bar[0],
+        'low': bar[1],
+        'close': bar[2],
+      };
+    });
+
+    final result = BacktestingEngine().run(asset: 'XAU/USD', candles: history);
+
+    expect(result.totalTrades, 1);
+    expect(result.wins, 0);
+    expect(result.losses, 1);
+    expect(result.trades.first.direction, 'BUY');
+    expect(result.trades.first.result, 'LOSS');
+    expect(result.trades.first.exitPrice, closeTo(15.6, 0.000001));
+    expect(result.trades.first.riskCalculationMethod, 'PERCENTAGE FALLBACK');
+    expect(result.trades.first.exitPrice, closeTo(15.6, 0.000001));
+  });
+
+  test('BUY take-profit opening gap wins even if candle later touches stop loss', () {
+    final candles = [
+      [10.0, 5.0, 8.0, 8.0],
+      [9.0, 4.0, 5.0, 5.0],
+      [12.0, 6.0, 11.0, 11.0],
+      [11.0, 5.0, 6.0, 6.0],
+      [14.0, 7.0, 13.0, 13.0],
+      [13.0, 6.0, 7.0, 7.0],
+      [15.0, 8.0, 14.0, 14.0],
+      [14.0, 7.0, 13.0, 13.0],
+      [18.0, 15.5, 16.0, 16.0],
+      [17.0, 14.5, 16.2, 15.8],
+      [16.4, 16.1, 16.2, 16.2],
+      [16.8, 15.5, 15.6, 16.6],
     ];
 
     final history = List.generate(candles.length, (i) {
@@ -104,7 +166,9 @@ void main() {
     expect(result.losses, 0);
     expect(result.trades.first.direction, 'BUY');
     expect(result.trades.first.result, 'WIN');
+    expect(result.trades.first.exitPrice, closeTo(16.6, 0.000001));
     expect(result.trades.first.riskCalculationMethod, 'PERCENTAGE FALLBACK');
+    expect(result.trades.first.exitPrice, closeTo(16.6, 0.000001));
   });
 
   test('date filter keeps earlier candles for warm-up', () {

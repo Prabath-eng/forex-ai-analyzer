@@ -84,6 +84,28 @@ class BacktestingEngine {
     _structure.reset();
   }
 
+  bool _isValidCandle(Map<String, dynamic> candle) {
+    final open = double.tryParse(candle['open']?.toString() ?? '');
+    final high = double.tryParse(candle['high']?.toString() ?? '');
+    final low = double.tryParse(candle['low']?.toString() ?? '');
+    final close = double.tryParse(candle['close']?.toString() ?? '');
+
+    if ([
+      open,
+      high,
+      low,
+      close,
+    ].any((value) => value == null || !value.isFinite || value <= 0)) {
+      return false;
+    }
+
+    return high! >= open! &&
+        high >= close! &&
+        low! <= open &&
+        low <= close &&
+        high >= low;
+  }
+
   double _number(Map<String, dynamic> candle, String key) {
     return double.tryParse(candle[key]?.toString() ?? '') ?? 0;
   }
@@ -305,6 +327,17 @@ class BacktestingEngine {
         (b['datetime'] ?? '').toString(),
       ),
     );
+    if (history.any((candle) => !_isValidCandle(candle))) {
+      return BacktestResult(
+        totalTrades: 0,
+        wins: 0,
+        losses: 0,
+        winRate: 0,
+        netProfitPercent: 0,
+        maxDrawdownPercent: 0,
+        trades: [],
+      );
+    }
     final trades = <BacktestTrade>[];
     var wins = 0;
     var losses = 0;
@@ -385,18 +418,27 @@ class BacktestingEngine {
           break;
         }
 
+        final open = _number(bar, 'open');
         final high = _number(bar, 'high');
         final low = _number(bar, 'low');
-        if (isBuy ? low <= sl : high >= sl) {
+        final stopLossGap = isBuy ? open <= sl : open >= sl;
+        final takeProfitGap = isBuy ? open >= tp : open <= tp;
+        if (stopLossGap || takeProfitGap) {
+          result = stopLossGap ? 'LOSS' : 'WIN';
+          exitPrice = open;
+          exitTime = barTime;
+          exitIndex = j;
+          break;
+        } else if (isBuy ? low <= sl : high >= sl) {
           result = 'LOSS';
           exitPrice = sl;
-          exitTime = (bar['datetime'] ?? '').toString();
+          exitTime = barTime;
           exitIndex = j;
           break;
         } else if (isBuy ? high >= tp : low <= tp) {
           result = 'WIN';
           exitPrice = tp;
-          exitTime = (bar['datetime'] ?? '').toString();
+          exitTime = barTime;
           exitIndex = j;
           break;
         }
