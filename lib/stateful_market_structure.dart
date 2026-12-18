@@ -83,6 +83,13 @@ class StatefulMarketStructure {
 
     if (detectedTrend == previousTrend) {
       state.current = detected;
+    } else {
+      state.current = MarketStructure(
+        structure: detected.structure,
+        trend: previousTrend,
+        bos: detected.bos,
+        choch: detected.choch,
+      );
     }
 
     return state.current!;

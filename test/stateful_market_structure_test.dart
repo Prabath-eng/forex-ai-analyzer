@@ -70,6 +70,27 @@ void main() {
       expect(analyzer.pendingTrendFor('XAU/USD'), 'BEARISH');
     });
 
+    test('clears stale CHOCH when the next candle has neutral structure', () {
+      final analyzer = StatefulMarketStructure();
+      final first = analyzer.update(
+        asset: 'XAU/USD',
+        candles: addTimes(bullishChochBars(), 0),
+      );
+      expect(first.choch, true);
+
+      final neutralBars = List.generate(
+        9,
+        (_) => {'high': 10.0, 'low': 5.0, 'close': 8.0},
+      );
+      final next = analyzer.update(
+        asset: 'XAU/USD',
+        candles: addTimes(neutralBars, 20),
+      );
+
+      expect(next.trend, 'BULLISH');
+      expect(next.choch, false);
+    });
+
     test('confirms bearish reversal after bearish structure', () {
       final analyzer = StatefulMarketStructure();
       analyzer.update(asset: 'XAU/USD', candles: addTimes(bullishBars(), 0));

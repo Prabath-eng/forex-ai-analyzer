@@ -106,6 +106,45 @@ class BacktestingEngine {
         high >= low;
   }
 
+  DateTime? parseTimestamp(String raw) {
+    final normalized = raw.replaceFirst(" ", "T");
+    final hasTimezone = RegExp(r"(?:[zZ]|[+-]\d{2}:?\d{2})$")
+        .hasMatch(normalized);
+    return DateTime.tryParse(hasTimezone ? normalized : "${normalized}Z");
+  }
+
+  bool _hasValidTimestamps(List<Map<String, dynamic>> candles) {
+    final seenTimestamps = <int>{};
+
+    for (final candle in candles) {
+      final rawDatetime = candle["datetime"];
+      if (rawDatetime is! String) return false;
+
+      final parsed = parseTimestamp(rawDatetime);
+      if (parsed == null) return false;
+
+      final timestamp = parsed.toUtc().microsecondsSinceEpoch;
+      if (!seenTimestamps.add(timestamp)) return false;
+    }
+
+    return true;
+  }
+
+  Duration _maximumCandleGap(String timeframe) {
+    const intervals = <String, Duration>{
+      "1m": Duration(minutes: 1),
+      "5m": Duration(minutes: 5),
+      "15m": Duration(minutes: 15),
+      "30m": Duration(minutes: 30),
+      "1H": Duration(hours: 1),
+      "4H": Duration(hours: 4),
+      "1D": Duration(days: 1),
+    };
+    final interval = intervals[timeframe] ?? intervals["15m"]!;
+    if (timeframe == "1D") return const Duration(days: 4);
+    return Duration(microseconds: interval.inMicroseconds * 3 ~/ 2);
+  }
+
   double _number(Map<String, dynamic> candle, String key) {
     return double.tryParse(candle[key]?.toString() ?? '') ?? 0;
   }
@@ -317,17 +356,24 @@ class BacktestingEngine {
   BacktestResult run({
     required String asset,
     required List<Map<String, dynamic>> candles,
+    String timeframe = '15m',
     DateTime? startDate,
     DateTime? endDate,
+    double spreadPrice = 0,
+    double slippagePrice = 0,
   }) {
+    if (spreadPrice.isFinite == false ||
+        spreadPrice < 0 ||
+        slippagePrice.isFinite == false ||
+        slippagePrice < 0) {
+      throw ArgumentError(
+        "Spread and slippage must be finite, non-negative values",
+      );
+    }
     reset();
     final history = List<Map<String, dynamic>>.from(candles);
-    history.sort(
-      (a, b) => (a['datetime'] ?? '').toString().compareTo(
-        (b['datetime'] ?? '').toString(),
-      ),
-    );
-    if (history.any((candle) => !_isValidCandle(candle))) {
+    if (!_hasValidTimestamps(history) ||
+        history.any((candle) => !_isValidCandle(candle))) {
       return BacktestResult(
         totalTrades: 0,
         wins: 0,
@@ -338,6 +384,11 @@ class BacktestingEngine {
         trades: [],
       );
     }
+    history.sort(
+      (a, b) =>
+          parseTimestamp(a["datetime"] as String)!
+              .compareTo(parseTimestamp(b["datetime"] as String)!),
+    );
     final trades = <BacktestTrade>[];
     var wins = 0;
     var losses = 0;
@@ -366,8 +417,22 @@ class BacktestingEngine {
     final startKey = startDate?.toIso8601String().substring(0, 10);
     final endKey = endDate?.toIso8601String().substring(0, 10);
 
-    for (var i = 9; i < history.length - 1; i++) {
+    var segmentStartIndex = 0;
+    final maximumGap = _maximumCandleGap(timeframe);
+
+    for (var i = 1; i < history.length - 1; i++) {
+      final previousTime = parseTimestamp(
+        history[i - 1]["datetime"] as String,
+      )!;
+      final currentTime = parseTimestamp(history[i]["datetime"] as String)!;
+
+      if (currentTime.difference(previousTime) > maximumGap) {
+        segmentStartIndex = i;
+        _structure.reset();
+      }
+
       if (i < nextAvailableIndex) continue;
+      if (i - segmentStartIndex + 1 < 10) continue;
 
       final signalTime = (history[i]['datetime'] ?? '').toString();
       final signalDay = signalTime.length >= 10
@@ -377,10 +442,15 @@ class BacktestingEngine {
       if (startKey != null && signalDay.compareTo(startKey) < 0) continue;
       if (endKey != null && signalDay.compareTo(endKey) > 0) continue;
 
-      final available = history.sublist(0, i + 1).reversed.toList();
+      final available = history
+          .sublist(segmentStartIndex, i + 1)
+          .reversed
+          .toList();
       final signal = _signalForCandles(available, asset);
       if (signal != 'BUY' && signal != 'SELL') continue;
       final entry = history[i + 1];
+      final entryDateTime = parseTimestamp(entry['datetime'] as String)!;
+      if (entryDateTime.difference(currentTime) > maximumGap) continue;
       final entryTime = (entry['datetime'] ?? '').toString();
       final entryDay = entryTime.length >= 10 ? entryTime.substring(0, 10) : '';
       if (endKey != null &&
@@ -388,23 +458,27 @@ class BacktestingEngine {
         continue;
       }
 
-      final entryPrice = _number(entry, 'open');
-      if (entryPrice <= 0) continue;
+      final midEntryPrice = _number(entry, 'open');
+      if (midEntryPrice <= 0) continue;
       final isBuy = signal == 'BUY';
+      final spreadHalf = spreadPrice / 2;
+      final executionCost = spreadHalf + slippagePrice;
+      final entryPrice =
+          midEntryPrice + (isBuy ? executionCost : -executionCost);
       final atr = _atrCalculator.calculate(available);
       final atrRisk = atr == null
           ? null
           : _atrCalculator.calculateRisk(
               direction: signal,
-              entryPrice: entryPrice,
+              entryPrice: midEntryPrice,
               atr: atr,
             );
       final sl =
           atrRisk?['stopLoss'] ??
-          entryPrice * (1 + (isBuy ? -1 : 1) * stopLossPercent / 100);
+          midEntryPrice * (1 + (isBuy ? -1 : 1) * stopLossPercent / 100);
       final tp =
           atrRisk?['takeProfit'] ??
-          entryPrice * (1 + (isBuy ? 1 : -1) * takeProfitPercent / 100);
+          midEntryPrice * (1 + (isBuy ? 1 : -1) * takeProfitPercent / 100);
       var exitTime = '';
       var exitPrice = 0.0;
       var result = 'OPEN';
@@ -418,26 +492,41 @@ class BacktestingEngine {
           break;
         }
 
+        final previousBarTime = parseTimestamp(
+          history[j - 1]['datetime'] as String,
+        )!;
+        final currentBarTime = parseTimestamp(bar['datetime'] as String)!;
+        if (currentBarTime.difference(previousBarTime) > maximumGap) {
+          result = 'REVIEW';
+          exitTime = barTime;
+          exitIndex = j;
+          break;
+        }
+
         final open = _number(bar, 'open');
         final high = _number(bar, 'high');
         final low = _number(bar, 'low');
-        final stopLossGap = isBuy ? open <= sl : open >= sl;
-        final takeProfitGap = isBuy ? open >= tp : open <= tp;
+        final sideOffset = isBuy ? -spreadHalf : spreadHalf;
+        final sideOpen = open + sideOffset;
+        final sideHigh = high + sideOffset;
+        final sideLow = low + sideOffset;
+        final stopLossGap = isBuy ? sideOpen <= sl : sideOpen >= sl;
+        final takeProfitGap = isBuy ? sideOpen >= tp : sideOpen <= tp;
         if (stopLossGap || takeProfitGap) {
           result = stopLossGap ? 'LOSS' : 'WIN';
-          exitPrice = open;
+          exitPrice = sideOpen + (isBuy ? -slippagePrice : slippagePrice);
           exitTime = barTime;
           exitIndex = j;
           break;
-        } else if (isBuy ? low <= sl : high >= sl) {
+        } else if (isBuy ? sideLow <= sl : sideHigh >= sl) {
           result = 'LOSS';
-          exitPrice = sl;
+          exitPrice = sl + (isBuy ? -slippagePrice : slippagePrice);
           exitTime = barTime;
           exitIndex = j;
           break;
-        } else if (isBuy ? high >= tp : low <= tp) {
+        } else if (isBuy ? sideHigh >= tp : sideLow <= tp) {
           result = 'WIN';
-          exitPrice = tp;
+          exitPrice = tp + (isBuy ? -slippagePrice : slippagePrice);
           exitTime = barTime;
           exitIndex = j;
           break;
@@ -447,6 +536,9 @@ class BacktestingEngine {
       nextAvailableIndex = exitIndex + 1;
       final profit =
           ((exitPrice - entryPrice) / entryPrice) * 100 * (isBuy ? 1 : -1);
+      if (result != "REVIEW") {
+        result = profit > 0 ? "WIN" : "LOSS";
+      }
       trades.add(
         BacktestTrade(
           direction: signal,
@@ -456,14 +548,15 @@ class BacktestingEngine {
           stopLoss: sl,
           takeProfit: tp,
           exitTime: exitTime,
-          exitPrice: exitPrice,
+          exitPrice: result == 'REVIEW' ? null : exitPrice,
           result: result,
-          profitPercent: profit,
+          profitPercent: result == 'REVIEW' ? null : profit,
           riskCalculationMethod: atrRisk != null
               ? 'ATR-BASED'
               : 'PERCENTAGE FALLBACK',
         ),
       );
+      if (result == 'REVIEW') continue;
       if (result == 'WIN') {
         wins++;
         grossProfit += profit;
@@ -485,7 +578,7 @@ class BacktestingEngine {
       final drawdown = peak - equity;
       if (drawdown > maxDrawdown) maxDrawdown = drawdown;
     }
-    final total = trades.length;
+    final total = wins + losses;
     return BacktestResult(
       totalTrades: total,
       wins: wins,

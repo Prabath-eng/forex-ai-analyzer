@@ -14,6 +14,7 @@ import 'atr_calculator.dart';
 import 'services/api_key_service.dart';
 import 'services/market_data_service.dart';
 import 'services/trade_outcome_tracker.dart';
+import 'services/liquidity_sweep_detector.dart';
 
 int priceDecimals(String asset) {
   if (asset.startsWith("XAU")) return 2;
@@ -32,6 +33,7 @@ Map<String, dynamic> _runBacktestInBackground(Map<String, dynamic> args) {
 
   final result = BacktestingEngine().run(
     asset: args["asset"] as String,
+    timeframe: args["timeframe"] as String? ?? "15m",
     candles: candles,
     startDate: args["startDate"] == null
         ? null
@@ -39,6 +41,8 @@ Map<String, dynamic> _runBacktestInBackground(Map<String, dynamic> args) {
     endDate: args["endDate"] == null
         ? null
         : DateTime.parse(args["endDate"] as String),
+    spreadPrice: (args["spreadPrice"] as num?)?.toDouble() ?? 0,
+    slippagePrice: (args["slippagePrice"] as num?)?.toDouble() ?? 0,
   );
 
   return {
@@ -164,9 +168,22 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   int backtestCandleCount = 0;
   DateTime? backtestStartDate;
   DateTime? backtestEndDate;
+  final Map<String, double> backtestSpreadByAsset = {
+    "XAU/USD": 0,
+    "EUR/USD": 0,
+    "GBP/USD": 0,
+    "USD/JPY": 0,
+  };
+  final Map<String, double> backtestSlippageByAsset = {
+    "XAU/USD": 0,
+    "EUR/USD": 0,
+    "GBP/USD": 0,
+    "USD/JPY": 0,
+  };
 
   String signal = 'NEUTRAL';
   int signalConfidence = 50;
+  int currentMomentumScore = 0;
   double? entryPrice;
   double? stopLossPrice;
   double? takeProfitPrice;
@@ -184,6 +201,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   final Map<String, Map<String, String>> _quoteCache = {};
   final List<String> _priceDiagnostics = [];
   List<Map<String, dynamic>> liveCandles = [];
+  String? _lastSignalCalculationKey;
 
   List<Map<String, dynamic>> get _analysisCandles => liveCandles.length > 1
       ? liveCandles.skip(1).toList()
@@ -253,14 +271,6 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             ),
           ),
           const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: isBacktesting ? null : _runBacktest,
-              icon: const Icon(Icons.play_arrow),
-              label: Text(isBacktesting ? "Running..." : "RUN BACKTEST"),
-            ),
-          ),
           Text(
             'Structure: ${marketStructure.structure}',
             style: const TextStyle(color: Colors.white),
@@ -306,14 +316,6 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             ),
           ),
           const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: isBacktesting ? null : _runBacktest,
-              icon: const Icon(Icons.play_arrow),
-              label: Text(isBacktesting ? "Running..." : "RUN BACKTEST"),
-            ),
-          ),
           if (gaps.isEmpty)
             const Text(
               'No FVG detected',
@@ -371,14 +373,6 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             ),
           ),
           const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: isBacktesting ? null : _runBacktest,
-              icon: const Icon(Icons.play_arrow),
-              label: Text(isBacktesting ? "Running..." : "RUN BACKTEST"),
-            ),
-          ),
           if (blocks.isEmpty)
             const Text(
               'No Order Block detected',
@@ -679,8 +673,17 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
           _updateMarketStructure();
           _calculateMarketTrend();
 
-          if (mounted) {
-            _calculateSignal();
+          if (mounted && _analysisCandles.isNotEmpty) {
+            final completedCandleTime = _analysisCandles.first["datetime"]
+                ?.toString();
+            if (completedCandleTime != null && completedCandleTime.isNotEmpty) {
+              final signalKey =
+                  "$requestedAsset|$requestedTimeframe|$completedCandleTime";
+              if (signalKey != _lastSignalCalculationKey) {
+                _lastSignalCalculationKey = signalKey;
+                _calculateSignal();
+              }
+            }
           }
 
           debugPrint('Live candles loaded: ${liveCandles.length}');
@@ -719,6 +722,23 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   Future<void> _runBacktest({bool loadOnly = false}) async {
+    if (isBacktesting) return;
+
+    if (!loadOnly) {
+      final spread = backtestSpreadByAsset[selectedAsset] ?? 0;
+      final slippage = backtestSlippageByAsset[selectedAsset] ?? 0;
+      if (!spread.isFinite ||
+          spread < 0 ||
+          !slippage.isFinite ||
+          slippage < 0) {
+        setState(() {
+          backtestMessage =
+              "Enter valid non-negative Spread and Slippage values.";
+        });
+        return;
+      }
+    }
+
     final requestedAsset = selectedAsset;
     final requestedTimeframe = selectedTimeframe;
     final cacheKey = _candleCacheKey(requestedAsset, requestedTimeframe);
@@ -726,7 +746,6 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
     setState(() {
       isBacktesting = true;
       backtestMessage = null;
-      backtestResult = null;
     });
 
     try {
@@ -787,9 +806,12 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             _runBacktestInBackground,
             {
               "asset": requestedAsset,
+              "timeframe": requestedTimeframe,
               "candles": candles,
               "startDate": backtestStartDate?.toIso8601String(),
               "endDate": backtestEndDate?.toIso8601String(),
+              "spreadPrice": backtestSpreadByAsset[requestedAsset] ?? 0,
+              "slippagePrice": backtestSlippageByAsset[requestedAsset] ?? 0,
             },
           );
       final result = _backtestResultFromMap(resultData);
@@ -1107,6 +1129,7 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
           : 'PERCENTAGE FALLBACK';
       signal = newSignal;
       signalConfidence = confidence;
+      currentMomentumScore = momentumScore;
       signalBreakdown = newBreakdown;
       signalDebug =
           "Score: $score | Trend: $marketTrend | Structure: ${marketStructure.trend}";
@@ -1218,54 +1241,11 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
   }
 
   int _liquiditySweepScore() {
-    if (_analysisCandles.length < 5) return 0;
-
-    final liquidity = _liquidityLevels();
-    final current = _analysisCandles[0];
-
-    final high = double.tryParse(current["high"]?.toString() ?? "");
-    final low = double.tryParse(current["low"]?.toString() ?? "");
-    final close = double.tryParse(current["close"]?.toString() ?? "");
-
-    if (high == null || low == null || close == null) return 0;
-
-    int score = 0;
-
-    if (liquidity["high"]! > 0 &&
-        high > liquidity["high"]! &&
-        close < liquidity["high"]!) {
-      score -= 2;
-    }
-
-    if (liquidity["low"]! > 0 &&
-        low < liquidity["low"]! &&
-        close > liquidity["low"]!) {
-      score += 2;
-    }
-
-    return score;
+    return const LiquiditySweepDetector().sweepScore(_analysisCandles);
   }
 
   Map<String, double> _liquidityLevels() {
-    if (_analysisCandles.length < 10) {
-      return {"high": 0, "low": 0};
-    }
-
-    final recent = _analysisCandles.take(30).toList();
-    final highs = recent
-        .map((c) => double.tryParse(c["high"]?.toString() ?? ""))
-        .whereType<double>()
-        .toList();
-    final lows = recent
-        .map((c) => double.tryParse(c["low"]?.toString() ?? ""))
-        .whereType<double>()
-        .toList();
-
-    if (highs.isEmpty || lows.isEmpty) {
-      return {"high": 0, "low": 0};
-    }
-
-    return {"high": highs.reduce(math.max), "low": lows.reduce(math.min)};
+    return const LiquiditySweepDetector().liquidityLevels(_analysisCandles);
   }
 
   final List<String> assets = ['XAU/USD', 'EUR/USD', 'GBP/USD', 'USD/JPY'];
@@ -1376,14 +1356,6 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
           children: [
             _buildAssetSelector(),
             const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: ElevatedButton.icon(
-                onPressed: isBacktesting ? null : _runBacktest,
-                icon: const Icon(Icons.play_arrow),
-                label: Text(isBacktesting ? "Running..." : "RUN BACKTEST"),
-              ),
-            ),
             _buildMarketHeader(),
             const SizedBox(height: 12),
             SizedBox(
@@ -1603,14 +1575,6 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             ],
           ),
           const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: isBacktesting ? null : _runBacktest,
-              icon: const Icon(Icons.play_arrow),
-              label: Text(isBacktesting ? "Running..." : "RUN BACKTEST"),
-            ),
-          ),
           Text(
             signalDebug,
             style: const TextStyle(color: Colors.white54, fontSize: 11),
@@ -1880,14 +1844,22 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
           children: [
             _analysisCard(
               'ICT',
-              'Bullish',
-              'Liquidity sweep detected',
+              _liquidityLabel(),
+              _liquidityLabel() == 'Bullish Sweep'
+                  ? 'Sell-side liquidity swept'
+                  : _liquidityLabel() == 'Bearish Sweep'
+                  ? 'Buy-side liquidity swept'
+                  : 'No confirmed liquidity sweep',
               Icons.track_changes,
             ),
             _analysisCard(
               'SMC',
-              'Bullish',
-              'Order Block + BOS',
+              marketStructure.trend,
+              '${marketStructure.structure} | ${marketStructure.choch
+                  ? 'CHOCH confirmed'
+                  : marketStructure.bos
+                  ? 'BOS confirmed'
+                  : 'No confirmed BOS / CHOCH'}',
               Icons.account_tree,
             ),
             _analysisCard(
@@ -1912,8 +1884,16 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             ),
             _analysisCard(
               'Momentum',
-              'Strong',
-              'Buying pressure rising',
+              currentMomentumScore > 0
+                  ? 'Bullish'
+                  : currentMomentumScore < 0
+                  ? 'Bearish'
+                  : 'Neutral',
+              currentMomentumScore > 0
+                  ? 'Recent average closes are rising'
+                  : currentMomentumScore < 0
+                  ? 'Recent average closes are falling'
+                  : 'Momentum is neutral or insufficient',
               Icons.speed,
             ),
           ],
@@ -1979,14 +1959,6 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             ],
           ),
           const SizedBox(height: 12),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              onPressed: isBacktesting ? null : _runBacktest,
-              icon: const Icon(Icons.play_arrow),
-              label: Text(isBacktesting ? "Running..." : "RUN BACKTEST"),
-            ),
-          ),
           _newsRow(
             'US Dollar weakens as market expects rate cuts',
             'USD',
@@ -2072,28 +2044,50 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
             ],
           ),
           const SizedBox(height: 14),
-          const Text(
-            'BUY BIAS',
+          Text(
+            signal,
             style: TextStyle(
-              color: Color(0xFF00E676),
+              color: signal == 'BUY'
+                  ? const Color(0xFF00E676)
+                  : signal == 'SELL'
+                  ? const Color(0xFFFF5252)
+                  : Colors.white70,
               fontSize: 24,
               fontWeight: FontWeight.w900,
             ),
           ),
           const SizedBox(height: 8),
-          const Text(
-            'World news, market structure, ICT, SMC, '
-            'price action and momentum are currently '
-            'aligned with a bullish scenario.',
-            style: TextStyle(color: Colors.white70, height: 1.4),
+          Text(
+            signal == 'BUY'
+                ? 'Bullish conditions meet the current signal rules.'
+                : signal == 'SELL'
+                ? 'Bearish conditions meet the current signal rules.'
+                : 'No trade direction is confirmed by the current rules.',
+            style: const TextStyle(color: Colors.white70, height: 1.4),
           ),
           const SizedBox(height: 14),
           Row(
             children: [
-              Expanded(child: _finalMetric('Structure', 'Bullish')),
-              Expanded(child: _finalMetric('Momentum', 'Strong')),
-              Expanded(child: _finalMetric('Confidence', '87%')),
+              Expanded(child: _finalMetric('Structure', marketStructure.trend)),
+              Expanded(
+                child: _finalMetric(
+                  'Momentum',
+                  currentMomentumScore > 0
+                      ? 'Bullish'
+                      : currentMomentumScore < 0
+                      ? 'Bearish'
+                      : 'Neutral',
+                ),
+              ),
+              Expanded(
+                child: _finalMetric('Signal Score', '$signalConfidence/100'),
+              ),
             ],
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Internal score only — not a win probability.',
+            style: TextStyle(color: Colors.white54, fontSize: 11),
           ),
         ],
       ),
@@ -2174,16 +2168,6 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
                     ],
                   ),
                   const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton.icon(
-                      onPressed: isBacktesting ? null : _runBacktest,
-                      icon: const Icon(Icons.play_arrow),
-                      label: Text(
-                        isBacktesting ? "Running..." : "RUN BACKTEST",
-                      ),
-                    ),
-                  ),
                   SizedBox(
                     height: 330,
                     width: double.infinity,
@@ -2562,16 +2546,6 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
                     style: TextStyle(color: Colors.white54, fontSize: 11),
                   ),
                   const SizedBox(height: 12),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton.icon(
-                      onPressed: isBacktesting ? null : _runBacktest,
-                      icon: const Icon(Icons.play_arrow),
-                      label: Text(
-                        isBacktesting ? "Running..." : "RUN BACKTEST",
-                      ),
-                    ),
-                  ),
                   TextField(
                     controller: _apiKeyController,
                     obscureText: true,
@@ -2824,6 +2798,83 @@ class _AnalyzerHomeState extends State<AnalyzerHome> {
               "Load market candles to select a date range.",
               style: TextStyle(color: Colors.orangeAccent),
             ),
+          const SizedBox(height: 16),
+          const Text(
+            "TRANSACTION COST SETTINGS",
+            style: TextStyle(fontWeight: FontWeight.bold),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            "Asset: $selectedAsset | Values are in price units, not pips.",
+            style: const TextStyle(color: Colors.white70, fontSize: 12),
+          ),
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: TextFormField(
+                  key: ValueKey("spread_$selectedAsset"),
+                  initialValue: (backtestSpreadByAsset[selectedAsset] ?? 0)
+                      .toString(),
+                  enabled: !isBacktesting,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: "Spread",
+                    helperText: "Full spread",
+                    border: OutlineInputBorder(),
+                  ),
+                  onChanged: (value) {
+                    final parsed = double.tryParse(value.trim());
+                    if (value.trim().isEmpty) {
+                      backtestSpreadByAsset[selectedAsset] = 0;
+                    } else if (parsed != null &&
+                        parsed.isFinite &&
+                        parsed >= 0) {
+                      backtestSpreadByAsset[selectedAsset] = parsed;
+                    } else {
+                      backtestSpreadByAsset[selectedAsset] = double.nan;
+                    }
+                  },
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: TextFormField(
+                  key: ValueKey("slippage_$selectedAsset"),
+                  initialValue: (backtestSlippageByAsset[selectedAsset] ?? 0)
+                      .toString(),
+                  enabled: !isBacktesting,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: "Slippage",
+                    helperText: "Per execution",
+                    border: OutlineInputBorder(),
+                  ),
+                  onChanged: (value) {
+                    final parsed = double.tryParse(value.trim());
+                    if (value.trim().isEmpty) {
+                      backtestSlippageByAsset[selectedAsset] = 0;
+                    } else if (parsed != null &&
+                        parsed.isFinite &&
+                        parsed >= 0) {
+                      backtestSlippageByAsset[selectedAsset] = parsed;
+                    } else {
+                      backtestSlippageByAsset[selectedAsset] = double.nan;
+                    }
+                  },
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            "Note: Twelve Data candles are used as a mid-price approximation, not actual Exness bid/ask execution prices.",
+            style: TextStyle(color: Colors.orangeAccent, fontSize: 11),
+          ),
           if (backtestMessage != null)
             Padding(
               padding: const EdgeInsets.only(top: 8),

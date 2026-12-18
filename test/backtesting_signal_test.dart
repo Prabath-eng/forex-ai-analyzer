@@ -95,5 +95,78 @@ void main() {
     expect(result.wins, 1);
     expect(result.losses, 0);
     expect(result.trades.first.result, 'WIN');
+
+    final bearishCandles = candles.map((c) {
+      final open = c["open"] as double;
+      final high = c["high"] as double;
+      final low = c["low"] as double;
+      final close = c["close"] as double;
+      return <String, dynamic>{
+        "datetime": c["datetime"],
+        "open": 25 - open,
+        "high": 25 - low,
+        "low": 25 - high,
+        "close": 25 - close,
+      };
+    }).toList();
+    final bearishResult = BacktestingEngine().run(
+      asset: "XAU/USD",
+      candles: bearishCandles,
+    );
+    expect(bearishResult.totalTrades, 1);
+    expect(bearishResult.trades.first.direction, "SELL");
+    final bearishWithCosts = BacktestingEngine().run(
+      asset: "XAU/USD",
+      candles: bearishCandles,
+      spreadPrice: 0.2,
+      slippagePrice: 0.05,
+    );
+    expect(bearishWithCosts.totalTrades, 1);
+    expect(bearishWithCosts.trades.first.direction, "SELL");
+    expect(
+      bearishWithCosts.trades.first.entryPrice,
+      closeTo(bearishResult.trades.first.entryPrice - 0.15, 0.000001),
+    );
+    expect(
+      bearishWithCosts.netProfitPercent,
+      lessThan(bearishResult.netProfitPercent),
+    );
+
+    final intradayGapCandles = candles
+        .map((c) => Map<String, dynamic>.from(c))
+        .toList();
+    for (var i = 4; i < intradayGapCandles.length; i++) {
+      final original = DateTime.parse(
+        intradayGapCandles[i]["datetime"] as String,
+      );
+      intradayGapCandles[i]["datetime"] = original
+          .add(const Duration(hours: 2))
+          .toIso8601String();
+    }
+    final intradayGapResult = BacktestingEngine().run(
+      asset: "XAU/USD",
+      timeframe: "15m",
+      candles: intradayGapCandles,
+    );
+    expect(intradayGapResult.totalTrades, 0);
+
+    final dailyWeekendCandles = candles.asMap().entries.map((entry) {
+      final i = entry.key;
+      final copy = Map<String, dynamic>.from(entry.value);
+      final day = i < 9 ? i : i + 2;
+      copy["datetime"] = DateTime(
+        2026,
+        1,
+        1,
+      ).add(Duration(days: day)).toIso8601String();
+      return copy;
+    }).toList();
+    final dailyWeekendResult = BacktestingEngine().run(
+      asset: "XAU/USD",
+      timeframe: "1D",
+      candles: dailyWeekendCandles,
+    );
+    expect(dailyWeekendResult.totalTrades, 1);
+    expect(dailyWeekendResult.wins, 1);
   });
 }
